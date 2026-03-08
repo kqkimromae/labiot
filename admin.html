@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <title>Admin Panel</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <style>
+        body { background: #0f172a; color: white; font-family: sans-serif; padding: 20px; }
+        .nav { display: flex; justify-content: space-between; margin-bottom: 20px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 15px; }
+        .card { background: #1e293b; padding: 15px; border-radius: 10px; text-align: center; border: 1px solid #334155; }
+        .card img { width: 100%; border-radius: 5px; }
+        .btn-call { background: #10b981; color: white; border: none; padding: 10px; width: 100%; cursor: pointer; margin-top: 5px; }
+        .btn-call:disabled { background: #444; cursor: not-allowed; }
+        .btn-next { background: #3b82f6; color: white; padding: 15px 30px; font-size: 1.2rem; cursor: pointer; border: none; border-radius: 5px; }
+    </style>
+</head>
+<body>
+    <div class="nav">
+        <button class="btn-next" onclick="callNext()">➡️ เรียกคิวถัดไป</button>
+        <button style="background:#ef4444; color:white; border:none; padding:10px; border-radius:5px;" onclick="socket.emit('admin_reset')">♻️ รีเซ็ตเริ่ม 001</button>
+    </div>
+    <div class="grid" id="list-container"></div>
+
+    <script>
+        const socket = io('http://192.168.137.193:5000');
+        let waitingQueues = [];
+
+        // เมื่อมีรูปส่งมาจากหน้าลูกค้า
+        socket.on('update_admin_view', function(data) {
+            // เช็คว่ามีคิวนี้หรือยัง ถ้ายังให้แอดเข้าลิสต์
+            if(!waitingQueues.find(q => q.number === data.number)) {
+                waitingQueues.push({
+                    number: data.number,
+                    image: data.image,
+                    calls: 0 // เพิ่มตัวนับเรียก
+                });
+                render();
+            }
+        });
+
+        function render() {
+            const container = document.getElementById('list-container');
+            container.innerHTML = '';
+            waitingQueues.forEach((q, index) => {
+                const div = document.createElement('div');
+                div.className = 'card';
+                div.innerHTML = `
+                    <img src="${q.image}">
+                    <h2>คิว ${q.number}</h2>
+                    <p>เรียกแล้ว: ${q.calls}/2</p>
+                    <button class="btn-call" ${q.calls >= 2 ? 'disabled' : ''} onclick="callSpecific(${index})">
+                        ${q.calls >= 2 ? 'ครบ 2 ครั้งแล้ว' : '🔊 เรียกเชิญ'}
+                    </button>
+                `;
+                container.appendChild(div);
+            });
+        }
+
+        // ฟังก์ชันเรียกคิวที่ระบุ
+        function callSpecific(index) {
+            if(waitingQueues[index].calls < 2) {
+                waitingQueues[index].calls++;
+                // ส่งข้อมูลกลับไปหน้าลูกค้าผ่าน Server (ใช้ Logic เดิมของคุณ)
+                socket.emit('admin_trigger_call', {
+                    number: waitingQueues[index].number,
+                    image: waitingQueues[index].image
+                });
+                render();
+            }
+        }
+
+        // ฟังก์ชันเรียกคิวถัดไป (คิวบนสุดที่ยังเรียกไม่ครบ)
+        function callNext() {
+            const nextIdx = waitingQueues.findIndex(q => q.calls < 2);
+            if(nextIdx !== -1) {
+                callSpecific(nextIdx);
+            }
+        }
+
+        socket.on('reset_admin_list', function() {
+            waitingQueues = [];
+            render();
+        });
+    </script>
+</body>
+</html>

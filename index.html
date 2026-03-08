@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <title>ระบบคิวอัจฉริยะ - ลูกค้า</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface"></script>
+    <style>
+        body { background: #0f172a; color: white; font-family: sans-serif; display: flex; height: 100vh; margin: 0; overflow: hidden; }
+        .main-content { flex: 2; display: flex; flex-direction: column; justify-content: center; align-items: center; border-right: 2px solid #334155; padding: 20px; }
+        .queue-label { color: #94a3b8; font-size: 2rem; margin-bottom: 0; }
+        .queue-number { font-size: 11rem; color: #fbbf24; margin: 0; font-weight: bold; text-shadow: 0 0 30px rgba(251, 191, 36, 0.4); }
+        .view-group { display: flex; gap: 15px; margin-top: 20px; }
+        .video-wrapper { position: relative; display: inline-block; line-height: 0; }
+        video { width: 380px; border-radius: 15px; border: 2px solid #475569; background: #000; display: block; }
+        #face-canvas { position: absolute; top: 0; left: 0; width: 380px; border-radius: 15px; pointer-events: none; }
+        #q-img-main { width: 380px; border-radius: 15px; border: 4px solid #38bdf8; object-fit: cover; }
+        .sidebar { flex: 0.8; background: #1e293b; padding: 20px; overflow-y: auto; }
+        .sidebar h2 { color: #fbbf24; font-size: 1.5rem; border-bottom: 2px solid #334155; padding-bottom: 10px; text-align: center; margin-top: 0; }
+        .history-item { background: #334155; border-radius: 15px; padding: 10px; margin-bottom: 15px; display: flex; align-items: center; gap: 12px; border: 2px solid #10b981; animation: slideIn 0.5s ease-out; }
+        .history-item img { width: 100px; height: 75px; border-radius: 8px; object-fit: cover; }
+        .history-item div h3 { margin: 0; color: #fff; font-size: 1.3rem; }
+        @keyframes slideIn { from { opacity: 0; transform: translateX(50px); } to { opacity: 1; transform: translateX(0); } }
+        #hidden-canvas { display: none; }
+        .audio-status { margin-top: 15px; color: #64748b; font-size: 0.9rem; }
+        #ai-status { margin-top: 8px; padding: 8px 20px; border-radius: 20px; font-size: 1rem; font-weight: bold; text-align: center; }
+        .ai-loading { background: #334155; color: #94a3b8; }
+        .ai-detected { background: #10b981; color: white; }
+        .ai-not-detected { background: #ef4444; color: white; }
+
+        /* กรอบวิดีโอกระพริบแดงเมื่อไม่พบใบหน้า */
+        @keyframes blinkRed {
+            0%, 100% { border-color: #ef4444; box-shadow: 0 0 20px #ef4444; }
+            50% { border-color: transparent; box-shadow: none; }
+        }
+        .blink-red { animation: blinkRed 0.5s ease-in-out 5; border: 4px solid #ef4444 !important; }
+    </style>
+</head>
+<body onclick="initAudio()">
+
+<div class="main-content">
+    <h1 class="queue-label">คิวปัจจุบัน</h1>
+    <p id="q-num" class="queue-number">---</p>
+
+    <div class="view-group">
+        <div style="text-align:center;">
+            <p style="font-size:0.8rem; color:#64748b; margin-bottom:5px;">กล้องสด (LIVE)</p>
+            <div class="video-wrapper">
+                <video id="video" autoplay playsinline></video>
+                <canvas id="face-canvas"></canvas>
+            </div>
+            <div id="ai-status" class="ai-loading">🤖 AI กำลังโหลด...</div>
+        </div>
+        <div style="text-align:center;">
+            <p style="font-size:0.8rem; color:#64748b; margin-bottom:5px;">รูปภาพที่บันทึก (CAPTURED)</p>
+            <img id="q-img-main" src="https://via.placeholder.com/380x285?text=Waiting..." alt="Captured">
+        </div>
+    </div>
+
+    <p id="status-text" class="audio-status">(🔊 คลิกที่หน้าจอ 1 ครั้งเพื่อเปิดระบบเสียง)</p>
+</div>
+
+<div class="sidebar">
+    <h2>🔔 กำลังเรียกเชิญ...</h2>
+    <div id="calling-list"></div>
+</div>
+
+<canvas id="hidden-canvas"></canvas>
+
+<script>
+    const video        = document.getElementById('video');
+    const hiddenCanvas = document.getElementById('hidden-canvas');
+    const faceCanvas   = document.getElementById('face-canvas');
+    const faceCtx      = faceCanvas.getContext('2d');
+    const qNum         = document.getElementById('q-num');
+    const qImgMain     = document.getElementById('q-img-main');
+    const callingList  = document.getElementById('calling-list');
+    const statusText   = document.getElementById('status-text');
+    const aiStatus     = document.getElementById('ai-status');
+    const videoEl      = document.getElementById('video');
+
+    let isAudioReady  = false;
+    let lastImageData = "";
+    let faceModel     = null;
+    let faceDetected  = false;
+
+    // 1. เชื่อมต่อกล้อง
+    navigator.mediaDevices.getUserMedia({ video: true })
+        .then(stream => {
+            video.srcObject = stream;
+            video.addEventListener('loadeddata', () => {
+                faceCanvas.width  = video.videoWidth  || 380;
+                faceCanvas.height = video.videoHeight || 285;
+                loadFaceModel();
+            });
+        })
+        .catch(err => console.error("Camera error:", err));
+
+    // 2. โหลด AI Model
+    async function loadFaceModel() {
+        aiStatus.className = 'ai-loading';
+        aiStatus.innerText = '🤖 AI กำลังโหลด...';
+        try {
+            faceModel = await blazeface.load();
+            aiStatus.innerText = '🤖 AI พร้อมใช้งาน';
+            detectFace();
+        } catch(e) {
+            aiStatus.innerText = '⚠️ AI โหลดไม่ได้';
+        }
+    }
+
+    // 3. ตรวจจับใบหน้า Real-time
+    async function detectFace() {
+        if (!faceModel) return;
+        try {
+            const predictions = await faceModel.estimateFaces(video, false);
+            faceCtx.clearRect(0, 0, faceCanvas.width, faceCanvas.height);
+
+            if (predictions.length > 0) {
+                faceDetected = true;
+                aiStatus.className = 'ai-detected';
+                aiStatus.innerText = `✅ ตรวจพบใบหน้า ${predictions.length} คน`;
+
+                const scaleX = faceCanvas.width  / video.videoWidth;
+                const scaleY = faceCanvas.height / video.videoHeight;
+
+                predictions.forEach(pred => {
+                    const x = pred.topLeft[0]     * scaleX;
+                    const y = pred.topLeft[1]     * scaleY;
+                    const w = (pred.bottomRight[0] - pred.topLeft[0]) * scaleX;
+                    const h = (pred.bottomRight[1] - pred.topLeft[1]) * scaleY;
+
+                    faceCtx.strokeStyle = '#10b981';
+                    faceCtx.lineWidth   = 3;
+                    faceCtx.strokeRect(x, y, w, h);
+                    faceCtx.fillStyle   = '#10b981';
+                    faceCtx.font        = '14px sans-serif';
+                    faceCtx.fillText('ตรวจพบใบหน้า', x, y > 15 ? y - 5 : y + 15);
+                });
+            } else {
+                faceDetected = false;
+                aiStatus.className = 'ai-not-detected';
+                aiStatus.innerText = '❌ ไม่พบใบหน้า';
+            }
+        } catch(e) { console.error(e); }
+
+        requestAnimationFrame(detectFace);
+    }
+
+    // 4. เปิดระบบเสียง
+    function initAudio() {
+        if (!isAudioReady) {
+            isAudioReady = true;
+            statusText.innerText = "✅ ระบบเสียงพร้อมใช้งาน";
+            statusText.style.color = "#10b981";
+            const silent = new SpeechSynthesisUtterance("");
+            window.speechSynthesis.speak(silent);
+            alert("🔊 ระบบเสียงขานคิวพร้อมทำงานแล้ว!");
+        }
+    }
+
+    // 5. พูดภาษาไทย
+    function speakThai(text) {
+        if (isAudioReady) {
+            window.speechSynthesis.cancel();
+            const msg = new SpeechSynthesisUtterance(text);
+            msg.lang = 'th-TH';
+            msg.rate = 0.9;
+            window.speechSynthesis.speak(msg);
+        }
+    }
+
+    // 6. กรอบกระพริบแดง
+    function blinkRedBorder() {
+        videoEl.classList.add('blink-red');
+        setTimeout(() => videoEl.classList.remove('blink-red'), 3000);
+    }
+
+    // 7. Socket.io
+    const PI_IP  = "192.168.137.193";
+    const socket = io(`http://${PI_IP}:5000`);
+
+    // เมื่อ ESP32 ส่ง snap มา
+    socket.on('request_photo', function(data) {
+        if (data.number === '---') {
+            qNum.innerText        = '---';
+            qImgMain.src          = "https://via.placeholder.com/380x285?text=Waiting...";
+            callingList.innerHTML = '';
+            return;
+        }
+
+        const fNum = data.number.toString().padStart(3, '0');
+
+        // ถ่ายรูปก่อนเสมอ
+        const ctx = hiddenCanvas.getContext('2d');
+        hiddenCanvas.width  = video.videoWidth;
+        hiddenCanvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0);
+        lastImageData = hiddenCanvas.toDataURL('image/jpeg');
+
+        if (!faceDetected) {
+            // ไม่พบใบหน้า
+            speakThai('ไม่พบใบหน้า กรุณายืนหน้ากล้อง');
+            blinkRedBorder();
+            // ส่งผลกลับ Pi เพื่อส่งต่อไป ESP32
+            socket.emit('face_check_result', { result: 'no_face' });
+            return; // หยุดไม่นับคิว
+        }
+
+        // พบใบหน้า → นับคิวปกติ
+        qNum.innerText = fNum;
+        qImgMain.src   = lastImageData;
+        speakThai(`หมายเลขคิวที่ ${fNum} ครับ`);
+
+        const link    = document.createElement('a');
+        link.href     = lastImageData;
+        link.download = `q_${fNum}.jpg`;
+        link.click();
+
+        socket.emit('face_check_result', { result: 'face_ok' });
+        socket.emit('send_image_to_admin', {
+            number:      fNum,
+            image:       lastImageData,
+            faceDetected: true
+        });
+    });
+
+    socket.on('admin_calling_now', function(data) {
+        speakThai(`ขอเชิญหมายเลข ${data.number} ค่ะ`);
+        let existingItem = document.getElementById('side-' + data.number);
+        if (!existingItem) {
+            const div = document.createElement('div');
+            div.id        = 'side-' + data.number;
+            div.className = 'history-item';
+            div.innerHTML = `
+                <img src="${data.image}">
+                <div>
+                    <h3>หมายเลข ${data.number}</h3>
+                    <p style="margin:0;font-size:0.8rem;color:#10b981">✅ ตรวจพบใบหน้า</p>
+                </div>
+            `;
+            callingList.insertBefore(div, callingList.firstChild);
+        } else {
+            existingItem.style.background = "#fbbf24";
+            setTimeout(() => { existingItem.style.background = "#334155"; }, 500);
+        }
+    });
+
+    socket.on('reset_admin_list', function() {
+        qNum.innerText        = '---';
+        callingList.innerHTML = '';
+        qImgMain.src          = "https://via.placeholder.com/380x285?text=Waiting...";
+    });
+</script>
+</body>
+</html>
